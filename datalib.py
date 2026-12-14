@@ -80,8 +80,10 @@ class Data:
     self._load_mesh()
     self.gather_fld_steps()
     self.gather_ptc_steps()
-    self.load_fld_keys(self.fld_steps[0],print_keys)
-    self.load_ptc_keys(self.ptc_steps[0],print_keys)
+    # A run may have no fld.*.h5 or ptc.*.h5 (output disabled, or stopped
+    # before the first dump); pass None so the key loaders leave keys empty.
+    self.load_fld_keys(self.fld_steps[0] if self.fld_steps else None, print_keys)
+    self.load_ptc_keys(self.ptc_steps[0] if self.ptc_steps else None, print_keys)
 
   def gather_fld_steps(self):
     num_re = re.compile(r"\d+")
@@ -107,6 +109,8 @@ class Data:
     '''
     self._ptc_keys = []
     self._current_ptc_step = step
+    if step is None:
+      return
     f_ptc = h5py.File(
       os.path.join(self._path, f"ptc.{self._current_ptc_step:05d}.h5"),
       "r",
@@ -121,7 +125,10 @@ class Data:
     Load the keys of the field file at a given step
     '''
     self._fld_keys = []
+    self._original_fld_keys = []
     self._current_fld_step = step
+    if step is None:
+      return
     f_fld = h5py.File(
       os.path.join(self._path, f"fld.{self._current_fld_step:05d}.h5"),
       "r",
