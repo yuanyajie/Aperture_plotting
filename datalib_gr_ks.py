@@ -133,7 +133,11 @@ class DataKerrSchild(DataSph):
   _mesh_loaded = False
   _metric_ready = False
 
-  def __init__(self, path, tile_size=4):
+  def __init__(self, path, tile_size=4, *, sampled_grid=True):
+    """Sample every downsample-th cell starting at the first cell center.
+    Set sampled_grid=False to reproduce the legacy endpoint coordinates.
+    """
+    self.sampled_grid = sampled_grid
     super().__init__(path)
     self.a = self._conf["bh_spin"]
     self.rH = rs_o(self.a)
@@ -149,19 +153,13 @@ class DataKerrSchild(DataSph):
                            "pressure_para_reduced", "pressure_perp_reduced", "plasma_beta_reduced"]
     self.tile_size = tile_size
     self.reduced_shape = (self.x1.shape[0] // tile_size, self.x1.shape[1] // tile_size)
-    self._rs_reduced = np.exp(
-      np.linspace(
-        0,
-        self._conf["size"][0],
-        self._conf["N"][0]
-        // self._conf["downsample"] // self.tile_size,
-      ) + self._conf["lower"][0]
-    )
-    self._ths_reduced = np.linspace(
-          0,
-          self._conf["size"][1],
-          self._conf["N"][1] // self._conf["downsample"] // self.tile_size,
-        ) + self._conf["lower"][1]
+    if sampled_grid:
+      self._rs_reduced, self._ths_reduced = self._sampled_axes(tile_size)
+    else:
+      lower, size = self._conf["lower"], self._conf["size"]
+      nth, nr = self.reduced_shape
+      self._rs_reduced = np.exp(np.linspace(0, size[0], nr) + lower[0])
+      self._ths_reduced = np.linspace(0, size[1], nth) + lower[1]
 
     self._rv_reduced, self._thv_reduced = np.meshgrid(self._rs_reduced, self._ths_reduced)
     self.x1_reduced = self._rv_reduced * np.sin(self._thv_reduced)
@@ -169,6 +167,29 @@ class DataKerrSchild(DataSph):
     self.compute_metrics()
     self.reload()
 
+
+  def _sampled_axes(self, tile_size):
+    # Tile centers in the uniform (log r, theta) coordinates.
+    stride = self._conf["downsample"]
+    axes = []
+    for n, size, lower in zip(self._conf["N"], self._conf["size"], self._conf["lower"]):
+      if n % (stride * tile_size):
+        raise ValueError("sampled grid must contain whole tiles")
+      offset = 0.5 + 0.5 * (tile_size - 1) * stride
+      axes.append(lower + (np.arange(0, n, stride * tile_size) + offset) * (size / n))
+    return np.exp(axes[0]), axes[1]
+
+  def _load_sph_mesh(self):
+    if not self.sampled_grid:
+      return super()._load_sph_mesh()
+    # Data._load_mesh already read the Cartesian plotting coordinates.
+    # fluxB requests this mesh again on every dump.
+    if "_rv" in self.__dict__:
+      return
+    self._r, self._theta = self._sampled_axes(1)
+    self._rv, self._thetav = np.meshgrid(self._r, self._theta)
+    self._dr = self._r[1] - self._r[0]
+    self._dtheta = self._theta[1] - self._theta[0]
 
   def save_diagnostics(self, name, array):
     path = os.path.join(self._path, f"diagnostics.{self._current_fld_step:05d}.h5")
@@ -472,10 +493,8 @@ class DataKerrSchild(DataSph):
       e3_vec_lower = self.lower_4d_vec(self.frf_transform[:, :, :, 2])
       Rs_inv = np.zeros((self.x1.shape[0], self.x1.shape[1], 4, 4))
       # This is dx_hat/dx
-      Rs_inv[:, :, 0, 0] = self.fluid_u_lower[..., 0]
-      Rs_inv[:, :, 0, 1] = self.fluid_u_lower[..., 1]
-      Rs_inv[:, :, 0, 2] = self.fluid_u_lower[..., 2]
-      Rs_inv[:, :, 0, 3] = self.fluid_u_lower[..., 3]
+      # The dual time basis is -u_mu since u_mu u^mu = -1.
+      Rs_inv[:, :, 0, :] = -self.fluid_u_lower
       Rs_inv[:, :, 1, 0] = e2_vec_lower[..., 0]
       Rs_inv[:, :, 1, 1] = e2_vec_lower[..., 1]
       Rs_inv[:, :, 1, 2] = e2_vec_lower[..., 2]

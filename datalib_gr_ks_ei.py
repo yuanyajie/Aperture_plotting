@@ -17,9 +17,10 @@
 # Consequences for a three-species run:
 #   * N_<s> is a genuine *number* flux for every species, ions included, so the
 #     total number flux is the plain sum over species.
-#   * T_<s> is the stress tensor *per unit rest mass*, so the physical ion
-#     stress is ion_mass * stress_i.  Summing the raw dumps would silently
-#     weigh an ion the same as an electron.
+#   * T_<s> is the stress tensor *per unit rest mass*, so multiply each
+#     species by its mass in simulation units. With normalize_to_ion_mass
+#     the ion has mass 1 and each lepton has mass 1/ion_mass. Otherwise the
+#     electron has mass 1 and the ion has mass ion_mass.
 #
 # datalib_gr_ks builds its derived quantities from "stress_e + stress_p" and
 # from a flux_lower that sums only e and p, so it drops ions entirely.  This
@@ -88,7 +89,8 @@ PHOTONS = "ph"
 # frf_T_munu) are already in that list.
 _DERIVED_KEYS = (
     "species_weights",
-    "num_flux_lower", "num_flux_upper", "num_flux_lower_reduced",
+    "num_flux_lower", "num_flux_upper",
+    "num_flux_lower_reduced", "num_flux_upper_reduced",
     "mass_flux_lower", "mass_flux_lower_reduced",
     "flux_norm", "flux_norm_reduced",
     "rho_proper", "rho_proper_reduced",
@@ -200,7 +202,7 @@ class DataKerrSchildEI(ks.DataKerrSchild):
 
     Adds, relative to the base class:
       * ``stress_i``, ``stress_ph`` -- assembled like stress_e/stress_p
-      * ``mass``          -- {"e": 1, "p": 1, "i": ion_mass, "ph": 1}
+      * ``mass``          -- rest masses in simulation units (photon factor 1)
       * ``charge``        -- {"e": -1, "p": 1, "i": 1, "ph": 0}
       * ``num_lower(s)``  -- per-species N_mu
       * ``stress_of(s)``  -- per-species T_mu_nu (mass-weighted on request)
@@ -239,15 +241,18 @@ class DataKerrSchildEI(ks.DataKerrSchild):
     # instance across instances is safe.
     _weighting = MassWeighting()
 
-    def __init__(self, path, tile_size=4, weighting="mass"):
-        super().__init__(path, tile_size)
+    def __init__(self, path, tile_size=4, weighting="mass", *, sampled_grid=True):
+        super().__init__(path, tile_size, sampled_grid=sampled_grid)
 
         self.ion_mass = self._conf.get("ion_mass", 1.0)
         self.num_species = self._conf.get("num_species", 2)
 
-        # Rest mass in units of the electron mass.  Photon momenta are not
-        # normalized to a rest mass, so stress_ph needs no factor.
-        self.mass = {"e": 1.0, "p": 1.0, "i": self.ion_mass, PHOTONS: 1.0}
+        # ion_mass is always the ratio m_i/m_e. Match the field solver's
+        # mass unit for stress, mass density and magnetization. Photon
+        # momenta already carry energy units and need no mass factor.
+        unit = self.ion_mass if self._conf.get("normalize_to_ion_mass", False) else 1.0
+        self.mass = {"e": 1.0 / unit, "p": 1.0 / unit,
+                     "i": self.ion_mass / unit, PHOTONS: 1.0}
         self.charge = {"e": -1.0, "p": 1.0, "i": 1.0, PHOTONS: 0.0}
 
         # Species actually present in this dump.  A pair run has no num_i, and
@@ -317,7 +322,7 @@ class DataKerrSchildEI(ks.DataKerrSchild):
             raise ValueError("weighting %r gave no weight for species %r"
                              % (self.weighting, missing))
 
-        total = np.zeros_like(self.x1)
+        total = np.zeros_like(self.x1, dtype=float)
         for sp in self.plasma_species:
             w = np.asarray(raw[sp], dtype=float)
             if np.any(w < 0.0):
@@ -336,15 +341,19 @@ class DataKerrSchildEI(ks.DataKerrSchild):
         return {sp: np.where(empty, share, raw[sp] / safe)
                 for sp in self.plasma_species}
 
+    def _timelike_norm(self, upper, lower):
+        # A spacelike deposited current has no rest frame. Taking abs()
+        # here would give u.u = +1 and a negative projected mass density.
+        with np.errstate(invalid="ignore"):
+            return np.sqrt(-self.dot_4d(upper, lower))
+
     # u = flux / norm, keeping the base class's idiom for zero-norm cells:
     # they retain the raw flux rather than being zeroed, so pair-plasma output
     # matches datalib_gr_ks even on the axis, where the metric is singular.
     @staticmethod
     def _normalize_flux(flux, norm):
-        u = np.copy(flux)
-        idx = np.where(norm > 0)
-        u[idx] = flux[idx] / norm[idx][..., np.newaxis]
-        return u
+        scale = norm[..., np.newaxis]
+        return np.divide(flux, scale, out=np.copy(flux), where=scale != 0)
 
     # --- per-species accessors -------------------------------------------
 
@@ -356,7 +365,7 @@ class DataKerrSchildEI(ks.DataKerrSchild):
             getattr(self, "flux_%s1" % sp),
             getattr(self, "flux_%s2" % sp),
             getattr(self, "flux_%s3" % sp),
-        ], axis=-1)
+        ], axis=-1).astype(float, copy=False)
 
     # Covariant stress tensor T_mu_nu of one species, shape (..., 4, 4).
     # weighted=True multiplies by the rest mass, turning the dumped
@@ -389,8 +398,7 @@ class DataKerrSchildEI(ks.DataKerrSchild):
         return replace_naninf_with_zero(self.raise_4d_vec(self.num_lower(sp)))
 
     def species_n_proper(self, sp):
-        return np.sqrt(np.abs(
-            self.dot_4d(self.species_flux_upper(sp), self.num_lower(sp))))
+        return self._timelike_norm(self.species_flux_upper(sp), self.num_lower(sp))
 
     def species_u_upper(self, sp):
         return self._normalize_flux(self.species_flux_upper(sp),
@@ -408,7 +416,7 @@ class DataKerrSchildEI(ks.DataKerrSchild):
             self.g_upper + np.einsum("ija,ijb->ijab", u, u))
         return np.einsum("ijab,ijab->ij", h, self.stress_of(sp)) / 3.0
 
-    # Specific enthalpy per particle, h_s = (e_s + p_s) / n_s, in m_e c^2.
+    # Specific enthalpy per particle, h_s = (e_s + p_s) / n_s, in code energy units.
     # Tends to the rest mass m_s in the cold limit.
     def specific_enthalpy(self, sp):
         n = self.species_n_proper(sp)
@@ -445,7 +453,7 @@ class DataKerrSchildEI(ks.DataKerrSchild):
             T = T + self.stress_of(sp)
         return T
 
-    # Mass-weighted total stress: T_e + T_p + ion_mass * T_i
+    # Mass-weighted total stress in simulation units
     def total_stress(self):
         return self.group_stress(self.plasma_species)
 
@@ -501,6 +509,9 @@ class DataKerrSchildEI(ks.DataKerrSchild):
                 self.raise_4d_vec(self.num_flux_lower))
         elif key == "num_flux_lower_reduced":
             self.__dict__[key] = self.reduce_grid(self.num_flux_lower)
+        elif key == "num_flux_upper_reduced":
+            self.__dict__[key] = np.einsum(
+                "ijab,ijb->ija", self.g_upper_reduced, self.num_flux_lower_reduced)
 
         # Rest-mass flux, sum_s m_s (N_s)_mu
         elif key == "mass_flux_lower":
@@ -525,11 +536,10 @@ class DataKerrSchildEI(ks.DataKerrSchild):
                 W = W + w[sp][..., np.newaxis] * self.num_lower(sp)
             self.__dict__[key] = W
         elif key == "flux_norm":
-            self.__dict__[key] = np.sqrt(np.abs(
-                self.dot_4d(self.flux_upper, self.flux_lower)))
+            self.__dict__[key] = self._timelike_norm(self.flux_upper, self.flux_lower)
         elif key == "flux_norm_reduced":
-            self.__dict__[key] = np.sqrt(np.abs(
-                self.dot_4d(self.flux_upper_reduced, self.flux_lower_reduced)))
+            self.__dict__[key] = self._timelike_norm(
+                self.flux_upper_reduced, self.flux_lower_reduced)
 
         # --- fluid 4-velocity ---------------------------------------------
         # u^mu = W^mu / |W|.  The base class divides by n_proper instead,
